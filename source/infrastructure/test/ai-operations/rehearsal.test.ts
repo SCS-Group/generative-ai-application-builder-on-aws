@@ -19,11 +19,10 @@ import {
     names,
     Target
 } from '../../ai-operations/plan';
-import { Inputs, prepare, reviewChanges, Snapshot } from '../../ai-operations/release';
+import { Evidence, Inputs, prepare, reviewChanges, Snapshot } from '../../ai-operations/release';
 import { render } from '../../ai-operations/views';
 
 const account = '111122223333';
-const params = [{ ParameterKey: 'Example', ParameterValue: '/fixture', ResolvedValue: 'unchanged' }];
 const prefix = 'arn:aws:cloudformation:us-east-1:' + account + ':stack/';
 let template: Json;
 let snapshot: Inputs;
@@ -120,6 +119,59 @@ function checkMode(root: Json, id: string, mode: Mode) {
     expect(evaluate(root, root.Conditions.DeployCustomDashboard, id)).toBe(mode !== 'retired');
 }
 
+function evidence(item: Snapshot, root: Json, action: string): Evidence {
+    const StackId = item.target.stackId;
+    const ChangeSetName = 'review-step';
+    const id = prefix.replace(':stack/', ':changeSet/') + ChangeSetName + '/test-identity';
+    const Parameters = Object.entries<Json>(root.Parameters).map(([ParameterKey, p]) => ({
+        ParameterKey,
+        ParameterValue: item.parameters[ParameterKey] ?? '/fixture',
+        ...(p.Type.startsWith('AWS::SSM::') ? { ResolvedValue: 'unchanged' } : {})
+    }));
+    const currentStack = {
+        StackId,
+        StackStatus: 'UPDATE_COMPLETE',
+        Parameters,
+        RoleARN: 'current-role',
+        NotificationARNs: ['existing-topic'],
+        RollbackConfiguration: { MonitoringTimeInMinutes: 2 }
+    };
+    return {
+        currentStack,
+        request: { StackName: StackId, ChangeSetName, ChangeSetType: 'UPDATE', IncludeNestedStacks: true },
+        receipt: { Id: id, StackId },
+        template: { changeSetId: id, body: root },
+        plan: {
+            StackId,
+            ChangeSetName,
+            ChangeSetId: id,
+            IncludeNestedStacks: true,
+            Status: 'CREATE_COMPLETE',
+            ExecutionStatus: 'AVAILABLE',
+            NotificationARNs: currentStack.NotificationARNs,
+            RollbackConfiguration: currentStack.RollbackConfiguration,
+            Parameters: Parameters.map(({ ParameterKey, ResolvedValue }) => ({
+                ParameterKey,
+                ResolvedValue,
+                UsePreviousValue: true
+            })),
+            Changes:
+                action === 'OutputOnly'
+                    ? []
+                    : [
+                          {
+                              Type: 'Resource',
+                              ResourceChange: {
+                                  Action: action,
+                                  LogicalResourceId: dashboardKey(item.original),
+                                  ResourceType: 'AWS::CloudWatch::Dashboard'
+                              }
+                          }
+                      ]
+        }
+    };
+}
+
 function step(state: Inputs, index: number, mode: Mode) {
     const item = state.sources[index];
     const { root, future, review } = prepare(state, { name: item.target.name, mode });
@@ -127,25 +179,7 @@ function step(state: Inputs, index: number, mode: Mode) {
     expect(future!.Resources).toEqual(template.Resources);
     const old = item.target.mode;
     expect(review!.action).toBe(mode === 'retired' ? 'Remove' : old === 'retired' ? 'Add' : 'OutputOnly');
-    const plan = {
-        StackId: item.target.stackId,
-        Status: 'CREATE_COMPLETE',
-        ExecutionStatus: 'AVAILABLE',
-        Changes:
-            review!.action === 'OutputOnly'
-                ? []
-                : [
-                      {
-                          Type: 'Resource',
-                          ResourceChange: {
-                              Action: review!.action,
-                              LogicalResourceId: review!.logicalId,
-                              ResourceType: 'AWS::CloudWatch::Dashboard'
-                          }
-                      }
-                  ]
-    };
-    reviewChanges(review!, root!, { ...plan, Parameters: params }, { StackId: plan.StackId, Parameters: params });
+    reviewChanges(review!, state, future!, evidence(item, root!, review!.action));
     item.target.mode = mode;
     item.current = root!;
     item.live = mode === 'retired' ? null : render(item.original, item);
@@ -245,24 +279,83 @@ test('rejects stale inputs, changed WAF, output consumers, account and identity 
     expect(() => migration(root, 'retired')).toThrow();
 });
 
-test('rejects an unexpected change set even when the application template looks right', () => {
-    const { review, root } = prepare({ ...snapshot, combined: body }, { name: names[0], mode: 'redirect' });
-    const current = { StackId: review!.stackId, Parameters: params };
-    const verified = { ...current, Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE', Changes: [] };
-    reviewChanges(review!, root!, verified, current);
+test('rejects changed resource actions, stack settings, identities and incomplete change sets', () => {
+    const state = { ...snapshot, combined: body };
+    const { review, root, future } = prepare(state, { name: names[0], mode: 'redirect' });
+    const data = evidence(state.sources[0], root!, review!.action);
+    const check = (e: Evidence) => reviewChanges(review!, state, future!, e);
+    check(data);
     for (const edit of [
         { NextToken: 'more' },
         { StackId: 'other' },
+        { ChangeSetId: 'other' },
+        { IncludeNestedStacks: false },
+        { DeploymentMode: 'REVERT_DRIFT' },
+        { ImportExistingResources: true },
         { Status: 'FAILED' },
-        { Parameters: [{ ...params[0], UsePreviousValue: true, ResolvedValue: 'changed' }] },
+        { NotificationARNs: [] },
+        { RollbackConfiguration: {} },
         { Tags: [{ Key: 'unexpected', Value: 'change' }] },
         { RoleARN: 'other' },
         { Parameters: [] },
         { Changes: [{ Type: 'Resource', ResourceChange: { Action: 'Modify' } }] }
     ]) {
-        expect(() => reviewChanges(review!, root!, { ...verified, ...edit }, current)).toThrow();
+        expect(() => check({ ...data, plan: { ...data.plan, ...edit } })).toThrow();
     }
-    expect(() => reviewChanges(review!, template, verified, current)).toThrow();
+    for (const edit of [{ RoleARN: 'other' }, { NotificationARNs: ['other'] }, { ChangeSetName: 'other' }]) {
+        expect(() => check({ ...data, request: { ...data.request, ...edit } })).toThrow();
+    }
+    expect(() => check({ ...data, template: { ...data.template, body: template } })).toThrow();
+    expect(() => check({ ...data, template: { ...data.template, changeSetId: 'other' } })).toThrow();
+    const changed = structuredClone(data);
+    const isSsm = (p: Json) => p.ParameterKey.startsWith('SsmParameterValue');
+    changed.plan.Parameters.find(isSsm).ResolvedValue = 'changed';
+    expect(() => check(changed)).toThrow();
+    delete changed.plan.Parameters.find(isSsm).ResolvedValue;
+    delete changed.currentStack.Parameters.find(isSsm).ResolvedValue;
+    expect(() => check(changed)).toThrow();
+    const mismatched = structuredClone(data);
+    mismatched.currentStack.Parameters.find((p: Json) => p.ParameterKey === 'UseCaseUUID').ParameterValue = 'other';
+    expect(() => check(mismatched)).toThrow();
+}, 60000);
+
+test('rechecks pinned current, staged and future templates at review time', () => {
+    const state = { ...snapshot, combined: body };
+    const { review, root, future } = prepare(state, { name: names[0], mode: 'redirect' });
+    const data = evidence(state.sources[0], root!, review!.action);
+    for (const field of ['currentHash', 'previousStagedHash', 'candidateStagedHash']) {
+        expect(() => reviewChanges({ ...review!, [field]: 'stale' }, state, future!, data)).toThrow();
+    }
+    expect(() => reviewChanges(review!, state, state.staged, data)).toThrow();
+    const refreshed = structuredClone(state);
+    refreshed.staged.Metadata.NewVersion = true;
+    refreshed.stagedHash = fingerprint(refreshed.staged);
+    expect(() => reviewChanges(review!, refreshed, future!, data)).toThrow();
+    const updated = structuredClone(state);
+    updated.sources[0].current.Metadata.NewVersion = true;
+    expect(() => reviewChanges(review!, updated, future!, data)).toThrow();
+});
+
+test('invalid retirement states cannot be registered or carried forward', () => {
+    const targets = snapshot.sources.map((s) => structuredClone(s.target));
+    targets[0].mode = 'retired';
+    expect(() => managed(template, targets, account)).toThrow(/Redirect all/);
+    const staged = managed(
+        template,
+        targets.map((t) => ({ ...t, mode: 'redirect' })),
+        account
+    );
+    staged.Metadata.AiOperationsTargets = targets;
+    expect(() => carryForward(staged, template, account)).toThrow(/Redirect all/);
+    const missing = structuredClone(template);
+    delete missing.Metadata;
+    expect(() =>
+        managed(
+            missing,
+            targets.map((t) => ({ ...t, mode: 'redirect' })),
+            account
+        )
+    ).toThrow(/metadata/);
 });
 
 test('default staging is identical and changes to registered definitions stop publication', () => {
@@ -304,12 +397,29 @@ case "$1 $2" in
  "sts get-caller-identity") echo 111122223333 ;;
  "s3api list-objects-v2")
    case "$MOCK" in
-     missing) echo '{}' ;;
+     missing|created) echo '{}' ;;
      denied) exit 1 ;;
      *) echo '{"Contents":[{"Key":"AgentBuilderStack.template.json"}]}' ;;
    esac ;;
- "s3api get-object") cp previous.json "\${!#}" ;;
- "s3 cp") cp "$6" "$MOCK.result" ;;
+ "s3api get-object")
+   cp previous.json "\${!#}"
+   if [[ "$MOCK" == noetag ]]; then echo '{}'; else echo '{"ETag":"original"}'; fi ;;
+ "s3api put-object")
+   shift 2
+   while [[ $# -gt 0 ]]; do
+     case "$1" in
+       --body) file="$2" ;;
+       --if-match|--if-none-match) flag="$1"; tag="$2" ;;
+     esac
+     shift 2
+   done
+   if [[ "$MOCK" == missing || "$MOCK" == created ]]; then
+     [[ "$flag" == --if-none-match && "$tag" == '*' ]]
+   else
+     [[ "$flag" == --if-match && "$tag" == original ]]
+   fi
+   if [[ "$MOCK" == created || "$MOCK" == concurrent ]]; then echo conflict >&2; exit 1; fi
+   cp "$file" "$MOCK.result" ;;
  *) exit 2 ;;
 esac
 `,
@@ -335,6 +445,12 @@ esac
             });
         expect(run('denied').status).not.toBe(0);
         expect(existsSync(join(dir, 'denied.result'))).toBe(false);
+        for (const mode of ['created', 'concurrent', 'noetag']) {
+            const result = run(mode);
+            expect(result.status).not.toBe(0);
+            if (mode !== 'noetag') expect(result.stderr).toContain('conflict');
+            expect(existsSync(join(dir, mode + '.result'))).toBe(false);
+        }
         expect(run('missing').status).toBe(0);
         expect(readFileSync(join(dir, 'missing.result'), 'utf8')).toBe(text);
         const guarded = run('guarded');

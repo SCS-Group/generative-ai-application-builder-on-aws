@@ -19,12 +19,12 @@ function main([action, ...args]: string[]) {
     }
     if (action === 'review' && args.length === 4) {
         reviewChanges(read(args[0]), read(args[1]), read(args[2]), read(args[3]));
-        console.log('Resource actions and candidate match. No change set executed.');
+        console.log('Local evidence and both candidates match. No change set executed.');
         return;
     }
     assert(
         action === 'prepare' && (args.length === 2 || args.length === 4),
-        'Expected prepare INPUT NEW_DIRECTORY [WORKLOAD MODE] or review REVIEW TEMPLATE CHANGE_SET CURRENT_STACK'
+        'Expected prepare INPUT NEW_DIRECTORY [WORKLOAD MODE] or review REVIEW FRESH_INPUT FUTURE EVIDENCE'
     );
     const [input, dir, name, mode] = args;
     const candidate = prepare(read(input), args.length === 4 ? { name, mode: mode as Mode } : undefined);

@@ -38,6 +38,10 @@ export function validateTargets(targets: Target[], account: string): void {
         'Expected each of the three approved applications once'
     );
     assert(new Set(targets.map((t) => t.stackId)).size === names.length, 'Duplicate stack');
+    assert(
+        !targets.some((t) => t.mode === 'retired') || targets.every((t) => t.mode !== 'standalone'),
+        'Redirect all links before retirement. Restore all originals before reverting links'
+    );
     for (const t of targets) {
         equal(Object.keys(t).sort(), ['mode', 'name', 'stackId'], 'Unexpected target fields');
         assert(['standalone', 'redirect', 'retired'].includes(t.mode), 'Invalid mode');
@@ -125,7 +129,8 @@ export function managed(template: Json, targets: Target[], account: string): Jso
         const predicates = items.map((t) => ({ 'Fn::Equals': [{ Ref: 'AWS::StackId' }, t.stackId] }));
         return predicates.length === 1 ? predicates[0] : { 'Fn::Or': predicates };
     };
-    result.Metadata ??= {};
+    // Require the existing CDK metadata container so removing the registry is lossless.
+    assert(result.Metadata && Object.keys(result.Metadata).length, 'Missing original CDK metadata');
     result.Metadata[marker] = structuredClone(targets);
     result.Conditions.AiOperationsSelected = match(selected);
     const retired = selected.filter((t) => t.mode === 'retired');
