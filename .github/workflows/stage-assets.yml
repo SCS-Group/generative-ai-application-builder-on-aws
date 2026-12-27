@@ -30,6 +30,13 @@ on:
         default: false
   push:
     branches: [main]
+    # Local dashboard tooling and its staging guard have a separate release review.
+    # Any application or shared CDK source in the same push still runs normal staging.
+    paths-ignore:
+      - 'source/infrastructure/ai-operations/**'
+      - 'source/infrastructure/test/ai-operations/**'
+      - 'source/stage-assets.sh'
+      - '.github/workflows/stage-assets.yml'
 
 concurrency:
   group: stage-assets-${{ github.ref }}

@@ -196,7 +196,11 @@ upload_root_template() {
             # Templates are always uploaded and overwritten
             echo "Uploading root template: $template_name (always overwrite)"
             if [ -f "$root_folder/$template_name" ]; then
-                aws s3 cp --quiet --region "$region" "$root_folder/$template_name" "s3://$bucket_name/$template_name"
+                local source_template="$root_folder/$template_name"
+                if [[ "$template_name" == AgentBuilderStack.template.json && -f "$dashboard_stage/$template_name" ]]; then
+                    source_template="$dashboard_stage/$template_name"
+                fi
+                aws s3 cp --quiet --region "$region" "$source_template" "s3://$bucket_name/$template_name"
                 echo "Completed root template: $template_name"
             else
                 echo "Warning: Template file not found: $root_folder/$template_name"
@@ -672,6 +676,13 @@ main() {
     fi
     
     # Upload CDK assets
+    # Check the managed-update template before any uploads. Keep the CDK assembly pristine.
+    dashboard_stage=$(mktemp -d)
+    trap 'rm -f "$dashboard_stage/previous.json" "$dashboard_stage/AgentBuilderStack.template.json"; rmdir "$dashboard_stage"' EXIT
+    if [[ "$region" == us-east-1 && -f "$root_folder/AgentBuilderStack.template.json" ]]; then
+        bash infrastructure/ai-operations/stage.sh "$bucket_name" "$region" "$aws_account_id" \
+            "$root_folder/AgentBuilderStack.template.json" "$dashboard_stage"
+    fi
     upload_all_assets
     echo "CDK assets staging complete"
     
